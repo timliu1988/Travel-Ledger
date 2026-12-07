@@ -7,7 +7,7 @@ import { recognizeReceipts, dictHint } from './ocr.js';
 import { aiReady, aiReadReceipt, modelLabel, MODELS, preferredModel } from './ai.js';
 import { mountRangeCalendar, tripDays } from './calendar.js';
 import {
-  CATS, CURRENCIES, AVATAR_EMOJIS, flag, $, $$, esc, twd, money, rateStr, num, today, dayLabel, ls, toast, avatar,
+  CATS, CURRENCIES, AVATAR_EMOJIS, flag, $, $$, esc, fmt, twd, money, rateStr, num, today, dayLabel, ls, toast, avatar,
   openSheet, closeSheet, closeAllSheets, radio, check, avLabel, openViewer,
 } from './ui.js';
 
@@ -43,6 +43,48 @@ export function toTaxIncluded(r, items) {
   const sum = out.reduce((a, it) => a + it.amount, 0);
   if (r.total && Math.abs(sum - r.total) > 0.5 / p * 2) return null;
   return out.map(({ amountEx, ...it }) => it);
+}
+
+/**
+ * 免稅（退稅制）收據：品項記稅抜價（跟架上標籤一樣），帳目金額記「結帳總額 − 退稅」。
+ * - 含稅標價的品項（菸品、內稅收據）換回稅抜；折扣行保留，只算在可以折扣的品項上（菸品不折）
+ * - 品項合計應該等於「結帳總額 − 稅額」；收據本身四捨五入造成的 1～2 圓尾差保留在「與總額差額」
+ * 回傳 { items, gross, refund, tax, target, net, diff } ；資料不夠時回傳 null
+ */
+export function toTaxFree(r, items) {
+  const gross = r.total;
+  const taxSum = r.taxes ? Object.values(r.taxes).reduce((a, v) => a + (Number(v) || 0), 0) : null;
+  const tax = taxSum || r.refund || null;
+  if (!gross || !tax || !items.length) return null;
+  const refund = r.refund ?? (r.fee ? tax - r.fee : tax);
+  const p = 10 ** decimals(r.currency || 'JPY');
+  const rates = r.taxes ? Object.keys(r.taxes).map(Number).filter((x) => x > 0) : [];
+  const allIncl = r.taxMode === 'included';
+  const out = items.map((it) => ({ ...it }));
+  for (const it of out) {
+    if (!(it.taxIncl || allIncl)) continue;
+    const rate = it.taxRate || (rates.length === 1 ? rates[0] : 10);
+    const unitIncl = it.amount / (it.qty || 1);
+    it.inclOrig = round2(unitIncl);
+    it.taxRate = rate;
+    it.amount = Math.round(it.amount / (1 + rate / 100) * p) / p;
+  }
+  // 折扣只算在可以折扣的品項：對象金額＝不含含稅標價品項的合計 → 那些品項；否則算在全部正數品項
+  const pos = out.filter((it) => it.amount > 0);
+  out.filter((it) => it.amount < 0).forEach((d, k) => {
+    const key = 'd' + (k + 1);
+    const notIncl = pos.filter((it) => !it.inclOrig);
+    const sum = (l) => l.reduce((a, it) => a + it.amount, 0);
+    const group = d.base && Math.abs(sum(notIncl) - d.base) < 1 ? notIncl : d.base && Math.abs(sum(pos) - d.base) < 1 ? pos : (notIncl.length ? notIncl : pos);
+    group.forEach((it) => { it.dg = key; });
+    d.dfor = key;
+    d.dcount = group.length;
+  });
+  const target = Math.round((gross - tax) * p) / p;
+  let diff = Math.round((target - out.reduce((a, it) => a + it.amount, 0)) * p) / p;
+  // 四捨五入的尾差（例如優惠券分到 8%、10% 兩組時各自進位）不調到品項上，直接留在「與總額差額」那一行
+  for (const it of out) it.price = round2(it.amount / (it.qty || 1));
+  return { items: out, gross, refund, tax, target, net: Math.round((gross - refund) * p) / p, diff };
 }
 
 /** 品名是外文（日韓泰英等）才需要翻譯 */
@@ -439,6 +481,15 @@ export function openExpenseForm(id) {
           <label class="btn secondary file-btn">🖼️ 相簿<input type="file" accept="image/*" multiple data-receipt hidden></label>
         </div>
         <div class="hint receipt-hint">長收據可以分段拍：每段和上一段重疊一兩行，拍完再一起辨識。</div>
+        <label class="switch-row tf-row"><span>🧾 這張有退稅（免稅）<small class="muted" style="display:block;font-size:12px">品項記稅抜價，金額記「結帳總額 − 退稅」</small></span>
+          <input type="checkbox" name="taxFreeOn" ${v.taxFree ? 'checked' : ''}></label>
+        <div class="tf-box" ${v.taxFree ? '' : 'hidden'}>
+          <div class="row2">
+            <div class="field"><label>結帳總額（含稅）</label><input name="tfGross" inputmode="decimal" value="${v.taxFree?.gross ?? ''}" placeholder="收據上的合計"></div>
+            <div class="field"><label>退稅金額</label><input name="tfRefund" inputmode="decimal" value="${v.taxFree?.refund ?? ''}" placeholder="免稅返金額"></div>
+          </div>
+          <div class="hint tf-hint"></div>
+        </div>
         <button type="button" class="btn run-ocr-btn" data-act="run-ocr" hidden></button>
         <div class="ocr-status small" hidden></div>
         <div class="ocr-result" hidden></div>
@@ -530,10 +581,19 @@ export function openExpenseForm(id) {
     const payer = () => form.paidBy.value;
     const newItem = (name = '', amount = null, owners) => ({ name, nameZh: '', qty: 1, price: amount, amount, owners: owners || (payer() ? [payer()] : []) });
     // 品項下方那一行：日本外稅收據換算過的，左邊標「稅抜 298・8% 軽減」（點一下切換稅率）；右邊是數量 × 單價
+    // 單價不是整數時照實際小數顯示（例如湯匙 5.5 圓），不要被四捨五入成 6
+    const unitMoney = (n) => (n != null && Math.abs(n - Math.round(n)) > 0.004 ? `${fmt(n, 2)} ${cur()}` : money(n, cur()));
     const lineHTML = (it, i) => {
-      const qtyTxt = it.qty > 1 && it.price != null ? `${fmtQty(it.qty)} × ${money(it.price, cur())} ＝ ${money(it.amount, cur())}` : '';
-      if (it.priceEx == null || !it.taxRate) return qtyTxt;
-      return `<button type="button" class="ex-tag" data-tax="${i}">稅抜 ${money(it.priceEx, cur())}・${it.taxRate}%${it.taxRate === 8 ? ' 軽減' : ''}</button><span>${qtyTxt}</span>`;
+      const qtyTxt = it.qty > 1 && it.price != null ? `${fmtQty(it.qty)} × ${unitMoney(it.price)} ＝ ${money(it.amount, cur())}` : '';
+      // 標籤：收據上印的價格（換算後・稅率）
+      const yen = (n) => (cur() === 'JPY' ? `¥${fmt(n, Math.abs(n - Math.round(n)) > 0.004 ? 2 : 0)}` : unitMoney(n));
+      const r8 = (r) => `${r}%${r === 8 ? ' 軽減' : ''}`;
+      let tag = '';
+      if (it.inclOrig != null && it.taxRate) tag = `<button type="button" class="ex-tag" data-tax="${i}">税込${yen(it.inclOrig)}（税抜${yen(it.price)}・${r8(it.taxRate)}）</button>`;
+      else if (it.priceEx != null && it.taxRate) tag = `<button type="button" class="ex-tag" data-tax="${i}">税抜${yen(it.priceEx)}（税込${yen(it.price)}・${r8(it.taxRate)}）</button>`;
+      else if (it.taxRate && it.pt) tag = `<button type="button" class="ex-tag" data-tax="${i}">${it.pt === 'ex' ? '税抜' : '税込'}${yen(it.price)}（${r8(it.taxRate)}）</button>`;
+      else if (it.dfor) tag = `<span class="ex-tag">折扣只算在${it.dcount ? ` ${it.dcount} 個` : '可折扣的'}品項</span>`;
+      return tag ? `${tag}<span>${qtyTxt}</span>` : qtyTxt;
     };
     const fmtQty = (q) => (Number.isInteger(q) ? String(q) : String(round2(q)));
     const recalc = (i) => {
@@ -586,7 +646,10 @@ export function openExpenseForm(id) {
         const i = Number(tx.dataset.tax), it = items[i];
         it.taxRate = it.taxRate === 8 ? 10 : 8;
         const p = decimals(cur()) ? 100 : 1;
-        it.price = Math.round(it.priceEx * (1 + it.taxRate / 100) * p) / p;
+        if (it.inclOrig == null && it.priceEx == null) { recalc(i); return; } // 沒換算過的品項：只改稅率標示
+        it.price = it.inclOrig != null
+          ? round2(Math.round(it.inclOrig * (it.qty || 1) / (1 + it.taxRate / 100) * p) / p / (it.qty || 1)) // 免稅：含稅標價換回稅抜
+          : Math.round(it.priceEx * (1 + it.taxRate / 100) * p) / p;
         const inp = $$('.it-amt', root)[i];
         if (inp) inp.value = it.price;
         recalc(i);
@@ -700,6 +763,28 @@ export function openExpenseForm(id) {
     /* --- 辨識：有網路用 Gemini，沒有就用手機辨識 --- */
     let ocrBusy = false;
     let lastOcr = null; // 上一次辨識帶入的內容（換模型重跑時，沒改過的欄位就換成新結果）
+    let lastRaw = null; // 上一次 Gemini 讀到的原始結果（改勾「有退稅」時不用重新辨識，直接重算）
+    // 「這張有退稅」：辨識過就用原始結果重算；沒辨識過就只切換金額
+    const updTf = () => {
+      const g = num(form.tfGross.value), rf = num(form.tfRefund.value) || 0;
+      const box = $('.tf-hint', root);
+      if (!form.taxFreeOn.checked || !g) { box.textContent = ''; return; }
+      const net = Math.round((g - rf) * 100) / 100;
+      form.amount.value = net;
+      box.textContent = `記帳金額 ＝ ${money(g, cur())} − ${money(rf, cur())} ＝ ${money(net, cur())}`;
+    };
+    function onTaxFreeToggle() {
+      const on = form.taxFreeOn.checked;
+      $('.tf-box', root).hidden = !on;
+      if (lastRaw) { showOcrResult(lastRaw); updTf(); return; }
+      if (on && !num(form.tfGross.value)) form.tfGross.value = num(form.amount.value) || '';
+      if (!on && num(form.tfGross.value)) form.amount.value = form.tfGross.value;
+      updTf();
+      sync();
+    }
+    form.taxFreeOn.addEventListener('change', onTaxFreeToggle);
+    form.tfGross.addEventListener('input', () => { updTf(); sync(); });
+    form.tfRefund.addEventListener('input', () => { updTf(); sync(); });
     async function runOcr(pick) {
       if (ocrBusy || !receipts.length) return;
       ocrBusy = true;
@@ -771,12 +856,24 @@ export function openExpenseForm(id) {
         $(`input[name=currency][value="${r.currency}"]`, form).checked = true;
       }
       const c = cur();
+      lastRaw = r;
       let goodItems = r.items.filter((it) => it.amount);
-      const taxed = toTaxIncluded(r, goodItems);
-      if (taxed) goodItems = taxed;
+      const tfOn = form.taxFreeOn.checked;
+      const tf = tfOn ? toTaxFree(r, goodItems) : null;
+      const taxed = tfOn ? null : toTaxIncluded(r, goodItems);
+      if (tf) goodItems = tf.items;
+      else if (taxed) goodItems = taxed;
+      // 沒換算的品項也記下稅率和價格是稅抜還是含稅（標籤用）
+      goodItems = goodItems.map((it) => (it.taxRate && it.priceEx == null && it.inclOrig == null && it.amount > 0
+        ? { ...it, pt: tf || r.taxMode === 'excluded' ? 'ex' : 'in' } : it));
       let hadItems = items.some((it) => it.name || it.amount) && !(prev && itemSig() === prev.sig);
       if (hadItems && prev && goodItems.length && confirm('品項已經手動改過，要換成這次的辨識結果嗎？\n（按「取消」保留目前的品項）')) hadItems = false;
-      if (r.total && amountWasEmpty) form.amount.value = r.total;
+      if (tf) {
+        // 免稅：金額記「結帳總額 − 退稅」
+        form.tfGross.value = tf.gross;
+        form.tfRefund.value = tf.refund;
+        if (amountWasEmpty || prev) form.amount.value = tf.net;
+      } else if (r.total && amountWasEmpty) form.amount.value = r.total;
       // 日期：新增時一律用收據日期；編輯時只有原本沒日期才補上，有日期但不同就給按鈕
       const outOfTrip = !!(r.date && days.length && !days.includes(r.date));
       let dateFilled = false, dateBtn = false;
@@ -808,6 +905,9 @@ export function openExpenseForm(id) {
             ${hadItems ? `<button type="button" class="btn small secondary" data-ocr-items>用辨識結果取代品項</button>` : '<span class="small muted">品項已帶入下方明細 ✓</span>'}
             <button type="button" class="btn small" data-ocr-split>🧾 改成逐項分帳</button>
           </div>` : '<div class="kv"><span class="k">品項</span><span class="v">沒找到</span></div>'}
+        ${tf ? `<div class="small muted" style="margin-top:6px">🧾 免稅：結帳 ${money(tf.gross, c)} − 退稅 ${money(tf.refund, c)} ＝ <b>${money(tf.net, c)}</b>；品項已換成稅抜價${Math.abs(tf.diff) > 3 ? `<br><span style="color:var(--warn)">⚠️ 品項合計和稅抜總額差 ${money(tf.diff, c)}，請檢查品項</span>` : tf.diff ? `<br>收據四捨五入的尾差 ${money(tf.diff, c)} 顯示在「與總額差額」` : ''}</div>` : ''}
+        ${tfOn && !tf ? '<div class="small" style="color:var(--warn);margin-top:6px">⚠️ 讀不到這張收據的稅額或退稅金額，請手動填「結帳總額」和「退稅金額」</div>' : ''}
+        ${!tfOn && r.taxFree ? '<div class="banner info" style="margin-top:8px">這張好像是免稅收據，要用退稅方式計算嗎？ <button type="button" class="btn small" data-ocr-taxfree>套用</button></div>' : ''}
         ${taxed ? `<div class="small muted" style="margin-top:6px">🧮 已依稅率換算成含稅價（${Object.entries(r.taxes).map(([k, v]) => `${k}% 稅 ${money(v, c)}`).join('、')}）</div>` : ''}
         ${r.engine === 'local' && goodItems.some(needsTranslate) ? '<div class="small muted" style="margin-top:6px">品名會在連上網路後自動翻譯成中文。</div>' : ''}
         ${aiReady() ? `<div class="ocr-rerun"><button type="button" class="btn small secondary" data-ocr-rerun>🔄 換模型辨識</button><div class="rerun-pick" hidden></div></div>` : ''}
@@ -827,10 +927,14 @@ export function openExpenseForm(id) {
         if (b) runOcr(b.dataset.rerun);
       });
       box.querySelector('[data-ocr-total]')?.addEventListener('click', () => { form.amount.value = r.total; sync(); });
+      box.querySelector('[data-ocr-taxfree]')?.addEventListener('click', () => { form.taxFreeOn.checked = true; onTaxFreeToggle(); });
       box.querySelector('[data-ocr-store]')?.addEventListener('click', (ev) => { form.title.value = storeName; ev.target.remove(); toast('已換成收據上的店名'); });
       box.querySelector('[data-ocr-date]')?.addEventListener('click', (ev) => { form.date.value = r.date; drawDays(); ev.target.remove(); toast('已換成收據上的日期'); });
       const takeItems = () => {
-        items = goodItems.map((it) => normItem({ name: it.name, nameZh: it.nameZh || '', zhSource: it.zhSource || '', qty: it.qty > 0 ? it.qty : 1, amount: it.amount, ...(it.priceEx != null ? { priceEx: it.priceEx, taxRate: it.taxRate } : {}), owners: payer() ? [payer()] : [] }));
+        items = goodItems.map((it) => normItem({ name: it.name, nameZh: it.nameZh || '', zhSource: it.zhSource || '', qty: it.qty > 0 ? it.qty : 1, amount: it.amount, ...(it.priceEx != null ? { priceEx: it.priceEx, taxRate: it.taxRate } : {}),
+          ...(it.inclOrig != null ? { inclOrig: it.inclOrig, taxRate: it.taxRate } : {}), ...(it.dg ? { dg: it.dg } : {}), ...(it.dfor ? { dfor: it.dfor, dcount: it.dcount } : {}),
+          ...(it.pt && it.taxRate ? { pt: it.pt, taxRate: it.taxRate } : {}),
+          owners: payer() ? [payer()] : [] }));
         drawItems();
         sync();
       };
@@ -893,7 +997,12 @@ export function openExpenseForm(id) {
       const rates = tripRates(trip, D.exchanges);
       const r = c === trip.currency ? (card ? rates.cardRate : rates.rateOf(payer())) : null;
       eqBox.innerHTML = !amt || c === 'TWD' ? ''
-        : card && billed != null ? `＝ <b>${twd(billed)}</b> <span class="muted">已出帳 · 匯率 ${rateStr(billed / amt)}</span>`
+        : card && billed != null ? (() => {
+          // 免稅：帳單是含稅結帳總額換算的，依比例換成免稅部分
+          const g = form.taxFreeOn.checked ? num(form.tfGross.value) : null;
+          const bt = g > 0 ? billed * amt / g : billed;
+          return `＝ <b>${twd(bt)}</b> <span class="muted">已出帳 · 匯率 ${rateStr(billed / (g > 0 ? g : amt))}${g > 0 ? ` · 免稅後（帳單 ${twd(billed)}）` : ''}</span>`;
+        })()
           : r ? `≈ <b>${twd(amt * r)}</b> <span class="muted">${card ? '待出帳 · 預估匯率' : `${esc(memberName(payer()))}的匯率`} ${rateStr(r)}</span>` : '';
     };
     form.addEventListener('input', (ev) => { if (!ev.target.dataset.i) sync(); if (ev.target.name === 'date') drawDays(); });
@@ -924,6 +1033,8 @@ export function openExpenseForm(id) {
           name: (it.name || '').trim(), nameZh: (it.nameZh || '').trim(), zhSource: it.zhSource || '',
           qty: it.qty > 0 ? it.qty : 1, price: num(it.price), amount: num(it.amount), owners: (it.owners || []).filter((o) => ids.includes(o)),
           ...(it.priceEx != null && it.taxRate ? { priceEx: it.priceEx, taxRate: it.taxRate } : {}),
+          ...(it.inclOrig != null ? { inclOrig: it.inclOrig, taxRate: it.taxRate } : {}), ...(it.dg ? { dg: it.dg } : {}), ...(it.dfor ? { dfor: it.dfor, dcount: it.dcount || null } : {}),
+          ...(it.pt && it.taxRate ? { pt: it.pt, taxRate: it.taxRate } : {}),
         }))
         .filter((it) => it.amount);
       let amount = num(form.amount.value);
@@ -956,6 +1067,7 @@ export function openExpenseForm(id) {
         families: splitMode === 'family' ? famSel : null,
         items: cleanItems,
         billedTwd: method === 'card' && currency !== 'TWD' ? num(form.billedTwd.value) : null,
+        taxFree: form.taxFreeOn.checked && num(form.tfGross.value) > 0 ? { gross: num(form.tfGross.value), refund: num(form.tfRefund.value) || 0 } : null,
         date: form.date.value || (e ? (e.date || null) : today()), // 原本沒日期的（例如從 Excel 匯入）保持空白
         note: (() => { const n = form.note.value.trim(); return !amountPending && n === '金額待補' ? '' : n; })(),
         receiptCount: receiptsChanged ? receipts.length : oldCount,

@@ -34,6 +34,21 @@ const roundCur = (n, cur) => { const p = 10 ** decimals(cur); return Math.round(
 /** 小費、服務費類的品項（不攤稅） */
 export const isTip = (it) => /\b(tips?|gratuity|service\s*charge)\b|小費|服務費|チップ|サービス料|봉사료/i.test(`${it?.name || ''} ${it?.nameZh || ''}`);
 
+/** 折扣行（例如唐吉訶德優惠券）只算在指定的品項上（dfor ↔ dg），依金額比例攤進去；菸品等不能折扣的不會分到 */
+export function spreadDiscounts(items) {
+  if (!items.some((it) => it.dfor)) return items;
+  const out = items.map((it) => ({ ...it }));
+  for (const d of out.filter((it) => it.dfor)) {
+    const group = out.filter((it) => it.dg === d.dfor && it.amount > 0);
+    const gsum = group.reduce((a, it) => a + it.amount, 0);
+    if (!gsum) continue;
+    const disc = d.amount;
+    group.forEach((it) => { it.amount += disc * it.amount / gsum; });
+    d.amount = 0;
+  }
+  return out.filter((it) => it.amount !== 0);
+}
+
 /** 這趟的家庭分組：設定好的家庭 ＋ 沒分到家庭的旅伴（自己一組，id 是「m:成員id」） */
 export function tripGroups(trip) {
   const ids = trip.members ? trip.members.map((m) => m.id) : (trip.memberIds || []);
@@ -67,7 +82,7 @@ export function shareFractions(e, memberIds, groups) {
       return out;
     }
   }
-  const items = (e.items || []).filter((it) => (it.amount || 0) !== 0);
+  const items = spreadDiscounts((e.items || []).filter((it) => (it.amount || 0) !== 0));
   if (e.splitMode === 'items' && items.length) {
     // 收據總額和品項合計的差額（稅、折扣）依金額比例攤到品項；小費類品項不攤（美國小費是用含稅後的金額算的）
     const itemSum = items.reduce((a, it) => a + it.amount, 0);
@@ -130,7 +145,10 @@ export function expenseValue(e, trip, rates) {
   const toLocal = (twd) => (pr ? twd / pr : null);
   if (e.currency === 'TWD') return { cur: 'TWD', amt: e.amount, twd: e.amount, local: toLocal(e.amount), kind: 'twd' };
   if (e.method === 'card' && e.billedTwd != null) {
-    return { cur: 'TWD', amt: e.billedTwd, twd: e.billedTwd, local: isLocal ? e.amount : toLocal(e.billedTwd), kind: 'billed' };
+    // 免稅：帳單是含稅的結帳總額換算的，依「記帳金額 ÷ 結帳總額」換成免稅部分的台幣
+    const ratio = e.taxFree?.gross > 0 && e.currency !== 'TWD' ? e.amount / e.taxFree.gross : 1;
+    const bt = Math.round(e.billedTwd * ratio);
+    return { cur: 'TWD', amt: bt, twd: bt, local: isLocal ? e.amount : toLocal(bt), kind: 'billed' };
   }
   if (e.method === 'card') {
     const r = isLocal ? rates.cardRate : null;

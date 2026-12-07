@@ -262,10 +262,15 @@ export async function aiReadReceipt(dataUrls, currency, pick, ctl) {
       "nameZh": "繁體中文（台灣用語）的品名：用台灣慣用的商品或品牌名稱，並在括號內簡短說明是什麼，例如「克潰精α（腸胃藥）」「Calbee 薯條三兄弟（零食）」；看不出是什麼就直譯",
       "qty": 數量（沒寫就 1）,
       "amount": 這一行的金額小計，照收據上印的數字（數字；折扣、優惠用負數）,
-      "taxRate": 日本收據才填：這一項的消費稅率 8 或 10（品項旁有「＊」「※」「軽」等軽減稅率記號的是 8，沒有的是 10）；其他國家填 null }
+      "taxRate": 日本收據才填：這一項的消費稅率 8 或 10（品項旁有「＊」「※」「#」「軽」等軽減稅率記號的是 8，沒有的是 10）；其他國家填 null,
+      "taxIncl": 日本收據才填：這一行印的是含稅價就 true（例如菸品一律含稅標價、整張是內稅），印稅抜價就 false；其他國家填 null,
+      "base": 只有折扣行才填：收據上印的折扣對象金額（例如「クーポン割引対象 ¥3,972」），沒有就 null }
   ],
-  "taxMode": "日本收據才填：excluded（外稅：品項是稅抜價格，稅另外列「消費税等」）、included（內稅：品項已含稅）或 none（免稅）；其他國家填 null",
-  "taxes": 日本外稅收據才填：每種稅率印出來的稅額，例如 {"8": 37, "10": 0}；收據上有該稅率的品項但沒印稅額就填 0；其他情況填 null
+  "taxMode": "日本收據才填：excluded（外稅：品項加總是稅抜，合計＝品項＋稅）或 included（內稅：品項加總已經等於合計，例如「内、消費税等」）；其他國家填 null",
+  "taxes": 日本收據才填：每種稅率印出來的消費稅額，例如 {"8": 37, "10": 0}（外稅、內稅都填）；收據上有該稅率的品項但沒印稅額就填 0；其他情況填 null,
+  "taxFree": 是免稅（退稅）交易就 true：收據上有「免税取引」「免税」「Tax-Free」「Tax Refund」「免税返金額」「出国持出確認」「TaxRefund」等字樣；不是就 false,
+  "refund": 收據上印的退稅金額（「免税返金額」「Tax Refund」），沒印就 null,
+  "fee": 收據上印的退稅手續費，沒印就 null
 }
 規則：
 - items 只放商品、服務與折扣；不要放小計、合計、稅額、找零、付款方式、點數、收據編號。
@@ -286,11 +291,14 @@ export async function aiReadReceipt(dataUrls, currency, pick, ctl) {
     date: /^\d{4}-\d{2}-\d{2}$/.test(r.date || '') ? r.date : null,
     currency: /^[A-Z]{3}$/.test(r.currency || '') ? r.currency : null,
     total: isFinite(num(r.total)) && num(r.total) > 0 ? num(r.total) : null,
-    taxMode: ['excluded', 'included', 'none'].includes(r.taxMode) ? r.taxMode : null,
+    taxMode: ['excluded', 'included'].includes(r.taxMode) ? r.taxMode : null,
+    taxFree: r.taxFree === true,
+    refund: num(r.refund) > 0 ? num(r.refund) : null,
+    fee: num(r.fee) > 0 ? num(r.fee) : null,
     taxes: r.taxes && typeof r.taxes === 'object' ? Object.fromEntries(Object.entries(r.taxes).filter(([k, v]) => ['8', '10'].includes(String(k)) && isFinite(num(v))).map(([k, v]) => [k, num(v)])) : null,
     category: ['food', 'transport', 'stay', 'shopping', 'fun', 'other'].includes(r.category) ? r.category : null,
     items: (Array.isArray(r.items) ? r.items : [])
-      .map((it) => ({ name: String(it.name || '').slice(0, 60), nameZh: String(it.nameZh || '').slice(0, 60), qty: num(it.qty) > 0 ? num(it.qty) : 1, amount: num(it.amount), taxRate: [8, 10].includes(Number(it.taxRate)) ? Number(it.taxRate) : null }))
+      .map((it) => ({ name: String(it.name || '').slice(0, 60), nameZh: String(it.nameZh || '').slice(0, 60), qty: num(it.qty) > 0 ? num(it.qty) : 1, amount: num(it.amount), taxRate: [8, 10].includes(Number(it.taxRate)) ? Number(it.taxRate) : null, taxIncl: it.taxIncl === true, base: num(it.base) > 0 ? num(it.base) : null }))
       .filter((it) => isFinite(it.amount) && it.amount !== 0)
       .slice(0, 80),
     text: JSON.stringify(r, null, 1),

@@ -121,7 +121,8 @@ export function tripRowsHTML(d) {
     else split = `${ids.length} 人分`;
     let sub = '';
     if (r.val.kind === 'noamount') sub = '<span class="tag warn">金額待補</span>';
-    else if (r.val.kind === 'billed') sub = `${twd(r.billedTwd)} <span class="tag">已出帳</span>`;
+    else if (r.val.kind === 'billed') sub = `${twd(r.val.twd)} <span class="tag">已出帳</span>`;
+    if (r.taxFree) sub += ' <span class="tag">免稅</span>';
     else if (r.val.kind === 'pending') sub = `${r.val.twd != null ? '≈ ' + twd(r.val.twd) + ' ' : ''}<span class="tag warn">待出帳</span>`;
     else if (r.val.kind === 'cash' && r.val.twd != null) sub = `≈ ${twd(r.val.twd)}`;
     const names = (r.items || []).map((it) => it.nameZh || it.name).filter(Boolean);
