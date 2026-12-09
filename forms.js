@@ -46,6 +46,47 @@ export function toTaxIncluded(r, items) {
 }
 
 /**
+ * 用金額判斷日本收據是內稅還是外稅（不完全相信 Gemini 的判斷）：
+ * 品項加總（含折扣）＝ 合計 → 內稅；品項加總 ＋ 稅 ＝ 合計 → 外稅；都不是（例如唐吉訶德菸品含稅、其他稅抜混在一起）就照 Gemini 的
+ */
+export function fixTaxMode(r) {
+  if (!r?.total || !r.items?.length || r.currency && r.currency !== 'JPY') return r;
+  const sum = r.items.reduce((a, it) => a + (it.amount || 0), 0);
+  const tax = r.taxes ? Object.values(r.taxes).reduce((a, v) => a + (Number(v) || 0), 0) : 0;
+  if (Math.abs(sum - r.total) <= 2) return { ...r, taxMode: 'included' };
+  if (tax && Math.abs(sum + tax - r.total) <= 2) return { ...r, taxMode: 'excluded' };
+  return r;
+}
+
+/**
+ * 折扣只算在哪些品項：用收據印的「折扣對象金額」比對（用收據上原本印的金額），
+ * 依序試：全部、不含含稅標價品項（菸品）、少一項、少兩項；剛好對上的就是可以折扣的品項。
+ * 對不上或沒印對象金額 → 算在全部品項（dguess = true，標籤提醒確認）
+ */
+export function assignDiscounts(items) {
+  const pos = items.filter((it) => it.amount > 0);
+  const orig = (it) => (it.printed ?? it.amount);
+  const sum = (l) => l.reduce((a, it) => a + orig(it), 0);
+  items.filter((it) => it.amount < 0).forEach((d, k) => {
+    const key = 'd' + (k + 1);
+    let group = null;
+    if (d.base) {
+      const tries = [pos, pos.filter((it) => !it.taxIncl && it.inclOrig == null)];
+      for (let i = 0; i < pos.length; i++) tries.push(pos.filter((_, x) => x !== i));
+      for (let i = 0; i < pos.length && pos.length <= 30; i++) for (let j = i + 1; j < pos.length; j++) tries.push(pos.filter((_, x) => x !== i && x !== j));
+      group = tries.find((g) => g.length && Math.abs(sum(g) - d.base) < 1) || null;
+    }
+    d.dguess = !group;
+    group ||= pos;
+    group.forEach((it) => { it.dg = key; });
+    d.dfor = key;
+    d.dcount = group.length;
+    d.dexcl = pos.filter((it) => !group.includes(it)).map((it) => it.nameZh || it.name).filter(Boolean);
+  });
+  return items;
+}
+
+/**
  * 免稅（退稅制）收據：品項記稅抜價（跟架上標籤一樣），帳目金額記「結帳總額 − 退稅」。
  * - 含稅標價的品項（菸品、內稅收據）換回稅抜；折扣行保留，只算在可以折扣的品項上（菸品不折）
  * - 品項合計應該等於「結帳總額 − 稅額」；收據本身四捨五入造成的 1～2 圓尾差保留在「與總額差額」
@@ -60,26 +101,25 @@ export function toTaxFree(r, items) {
   const p = 10 ** decimals(r.currency || 'JPY');
   const rates = r.taxes ? Object.keys(r.taxes).map(Number).filter((x) => x > 0) : [];
   const allIncl = r.taxMode === 'included';
-  const out = items.map((it) => ({ ...it }));
+  const out = items.map((it) => ({ ...it, printed: it.amount }));
+  const rateOf = (it) => it.taxRate || (rates.length === 1 ? rates[0] : 10);
   for (const it of out) {
-    if (!(it.taxIncl || allIncl)) continue;
-    const rate = it.taxRate || (rates.length === 1 ? rates[0] : 10);
-    const unitIncl = it.amount / (it.qty || 1);
-    it.inclOrig = round2(unitIncl);
+    if (!(it.taxIncl || allIncl) || it.amount < 0) continue;
+    const rate = rateOf(it);
+    it.inclOrig = round2(it.amount / (it.qty || 1));
     it.taxRate = rate;
     it.amount = Math.round(it.amount / (1 + rate / 100) * p) / p;
   }
-  // 折扣只算在可以折扣的品項：對象金額＝不含含稅標價品項的合計 → 那些品項；否則算在全部正數品項
-  const pos = out.filter((it) => it.amount > 0);
-  out.filter((it) => it.amount < 0).forEach((d, k) => {
-    const key = 'd' + (k + 1);
-    const notIncl = pos.filter((it) => !it.inclOrig);
-    const sum = (l) => l.reduce((a, it) => a + it.amount, 0);
-    const group = d.base && Math.abs(sum(notIncl) - d.base) < 1 ? notIncl : d.base && Math.abs(sum(pos) - d.base) < 1 ? pos : (notIncl.length ? notIncl : pos);
-    group.forEach((it) => { it.dg = key; });
-    d.dfor = key;
-    d.dcount = group.length;
-  });
+  // 折扣只算在可以折扣的品項（用收據的折扣對象金額比對）
+  assignDiscounts(out);
+  // 內稅收據的折扣行也是含稅：依它分到的品項稅率分開換回稅抜（8%、10% 各自除）
+  for (const d of out.filter((it) => it.amount < 0 && (it.taxIncl || allIncl))) {
+    const g = out.filter((it) => it.dg === d.dfor && it.amount > 0);
+    const gp = g.reduce((a, it) => a + it.printed, 0);
+    if (!gp) continue;
+    d.inclOrig = d.amount;
+    d.amount = Math.round(g.reduce((a, it) => a + d.amount * (it.printed / gp) / (1 + rateOf(it) / 100), 0) * p) / p;
+  }
   const target = Math.round((gross - tax) * p) / p;
   let diff = Math.round((target - out.reduce((a, it) => a + it.amount, 0)) * p) / p;
   // 四捨五入的尾差（例如優惠券分到 8%、10% 兩組時各自進位）不調到品項上，直接留在「與總額差額」那一行
@@ -568,7 +608,7 @@ export function openExpenseForm(id) {
           <div class="it-line small muted" data-line="${i}">${lineHTML(it, i)}</div>
           <div class="it-zh-row"><span class="it-zh-ic">中</span><input class="it-zh" data-i="${i}" value="${esc(it.nameZh || '')}"
             placeholder="${needsTranslate(it) ? '連上網路後會自動翻譯' : '中文名稱（選填）'}"></div>
-          <div class="it-owners">${ownerBtns(it, i)}</div>
+          <div class="it-owners">${it.dfor ? '<span class="small muted">依品項自動分配</span>' : ownerBtns(it, i)}</div>
         </div>`).join('') || '<div class="muted small" style="padding:6px 0 10px">還沒有品項。可以拍收據辨識、手動新增，或貼上一整串清單。</div>';
       drawQuick();
       drawSum();
@@ -589,10 +629,17 @@ export function openExpenseForm(id) {
       const yen = (n) => (cur() === 'JPY' ? `¥${fmt(n, Math.abs(n - Math.round(n)) > 0.004 ? 2 : 0)}` : unitMoney(n));
       const r8 = (r) => `${r}%${r === 8 ? ' 軽減' : ''}`;
       let tag = '';
-      if (it.inclOrig != null && it.taxRate) tag = `<button type="button" class="ex-tag" data-tax="${i}">税込${yen(it.inclOrig)}（税抜${yen(it.price)}・${r8(it.taxRate)}）</button>`;
+      if (it.inclOrig != null && it.taxRate && !it.dfor) tag = `<button type="button" class="ex-tag" data-tax="${i}">税込${yen(it.inclOrig)}（税抜${yen(it.price)}・${r8(it.taxRate)}）</button>`;
       else if (it.priceEx != null && it.taxRate) tag = `<button type="button" class="ex-tag" data-tax="${i}">税抜${yen(it.priceEx)}（税込${yen(it.price)}・${r8(it.taxRate)}）</button>`;
       else if (it.taxRate && it.pt) tag = `<button type="button" class="ex-tag" data-tax="${i}">${it.pt === 'ex' ? '税抜' : '税込'}${yen(it.price)}（${r8(it.taxRate)}）</button>`;
-      else if (it.dfor) tag = `<span class="ex-tag">折扣只算在${it.dcount ? ` ${it.dcount} 個` : '可折扣的'}品項</span>`;
+      else if (it.dfor) {
+        const ex = it.dexcl || [];
+        const conv = it.inclOrig != null ? `税込${yen(it.inclOrig)}（税抜${yen(it.amount)}）・` : '';
+        const txt = it.dguess ? `折扣算在全部品項（收據沒寫對象金額，請確認）`
+          : ex.length ? `折扣只算在 ${it.dcount} 個品項・不含：${ex.slice(0, 2).join('、')}${ex.length > 2 ? ` 等 ${ex.length} 項` : ''}`
+            : `折扣算在全部 ${it.dcount || ''} 個品項`;
+        tag = `<span class="ex-tag" ${ex.length > 2 ? `title="${esc(ex.join('、'))}"` : ''}>${conv}${txt}</span>`;
+      }
       return tag ? `${tag}<span>${qtyTxt}</span>` : qtyTxt;
     };
     const fmtQty = (q) => (Number.isInteger(q) ? String(q) : String(round2(q)));
@@ -856,6 +903,7 @@ export function openExpenseForm(id) {
         $(`input[name=currency][value="${r.currency}"]`, form).checked = true;
       }
       const c = cur();
+      r = fixTaxMode(r); // 用金額驗算內稅／外稅
       lastRaw = r;
       let goodItems = r.items.filter((it) => it.amount);
       const tfOn = form.taxFreeOn.checked;
@@ -863,6 +911,7 @@ export function openExpenseForm(id) {
       const taxed = tfOn ? null : toTaxIncluded(r, goodItems);
       if (tf) goodItems = tf.items;
       else if (taxed) goodItems = taxed;
+      if (!tf && goodItems.some((it) => it.amount < 0)) goodItems = assignDiscounts(goodItems.map((it) => ({ ...it }))); // 一般收據的折扣也只算在可以折扣的品項
       // 沒換算的品項也記下稅率和價格是稅抜還是含稅（標籤用）
       goodItems = goodItems.map((it) => (it.taxRate && it.priceEx == null && it.inclOrig == null && it.amount > 0
         ? { ...it, pt: tf || r.taxMode === 'excluded' ? 'ex' : 'in' } : it));
@@ -932,7 +981,7 @@ export function openExpenseForm(id) {
       box.querySelector('[data-ocr-date]')?.addEventListener('click', (ev) => { form.date.value = r.date; drawDays(); ev.target.remove(); toast('已換成收據上的日期'); });
       const takeItems = () => {
         items = goodItems.map((it) => normItem({ name: it.name, nameZh: it.nameZh || '', zhSource: it.zhSource || '', qty: it.qty > 0 ? it.qty : 1, amount: it.amount, ...(it.priceEx != null ? { priceEx: it.priceEx, taxRate: it.taxRate } : {}),
-          ...(it.inclOrig != null ? { inclOrig: it.inclOrig, taxRate: it.taxRate } : {}), ...(it.dg ? { dg: it.dg } : {}), ...(it.dfor ? { dfor: it.dfor, dcount: it.dcount } : {}),
+          ...(it.inclOrig != null ? { inclOrig: it.inclOrig, taxRate: it.taxRate } : {}), ...(it.dg ? { dg: it.dg } : {}), ...(it.dfor ? { dfor: it.dfor, dcount: it.dcount, dexcl: it.dexcl || [], dguess: !!it.dguess, ...(it.inclOrig != null ? { inclOrig: it.inclOrig } : {}) } : {}),
           ...(it.pt && it.taxRate ? { pt: it.pt, taxRate: it.taxRate } : {}),
           owners: payer() ? [payer()] : [] }));
         drawItems();
@@ -1033,7 +1082,7 @@ export function openExpenseForm(id) {
           name: (it.name || '').trim(), nameZh: (it.nameZh || '').trim(), zhSource: it.zhSource || '',
           qty: it.qty > 0 ? it.qty : 1, price: num(it.price), amount: num(it.amount), owners: (it.owners || []).filter((o) => ids.includes(o)),
           ...(it.priceEx != null && it.taxRate ? { priceEx: it.priceEx, taxRate: it.taxRate } : {}),
-          ...(it.inclOrig != null ? { inclOrig: it.inclOrig, taxRate: it.taxRate } : {}), ...(it.dg ? { dg: it.dg } : {}), ...(it.dfor ? { dfor: it.dfor, dcount: it.dcount || null } : {}),
+          ...(it.inclOrig != null ? { inclOrig: it.inclOrig, taxRate: it.taxRate } : {}), ...(it.dg ? { dg: it.dg } : {}), ...(it.dfor ? { dfor: it.dfor, dcount: it.dcount || null, dexcl: it.dexcl || [], dguess: !!it.dguess } : {}),
           ...(it.pt && it.taxRate ? { pt: it.pt, taxRate: it.taxRate } : {}),
         }))
         .filter((it) => it.amount);
