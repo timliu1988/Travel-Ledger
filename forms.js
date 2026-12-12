@@ -121,7 +121,29 @@ export function toTaxFree(r, items) {
     d.amount = Math.round(g.reduce((a, it) => a + d.amount * (it.printed / gp) / (1 + rateOf(it) / 100), 0) * p) / p;
   }
   const target = Math.round((gross - tax) * p) / p;
-  let diff = Math.round((target - out.reduce((a, it) => a + it.amount, 0)) * p) / p;
+  const diffNow = () => Math.round((target - out.reduce((a, it) => a + it.amount, 0)) * p) / p;
+  let diff = diffNow();
+  // 品項合計比稅抜總額多很多：可能有含稅標價的品項（例如菸品）Gemini 沒標出來。
+  // 找「換回稅抜後剛好補上差額」的品項（先找不打折的），找到就當含稅標價換算
+  if (diff < -3) {
+    const cand = out.filter((it) => it.amount > 0 && it.inclOrig == null);
+    cand.sort((a, b) => (a.dg ? 1 : 0) - (b.dg ? 1 : 0));
+    const cut = (it) => it.amount * rateOf(it) / (100 + rateOf(it));
+    let hit = cand.filter((it) => Math.abs(cut(it) + diff) <= 2).slice(0, 1);
+    if (!hit.length) {
+      for (let i = 0; i < cand.length && !hit.length; i++) for (let j = i + 1; j < cand.length; j++) {
+        if (Math.abs(cut(cand[i]) + cut(cand[j]) + diff) <= 2) { hit = [cand[i], cand[j]]; break; }
+      }
+    }
+    for (const it of hit) {
+      const rate = rateOf(it);
+      it.inclOrig = round2(it.amount / (it.qty || 1));
+      it.taxRate = rate;
+      it.amount = Math.round(it.amount / (1 + rate / 100) * p) / p;
+      delete it.pt;
+    }
+    diff = diffNow();
+  }
   // 四捨五入的尾差（例如優惠券分到 8%、10% 兩組時各自進位）不調到品項上，直接留在「與總額差額」那一行
   for (const it of out) it.price = round2(it.amount / (it.qty || 1));
   return { items: out, gross, refund, tax, target, net: Math.round((gross - refund) * p) / p, diff };
